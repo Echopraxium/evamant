@@ -92,6 +92,9 @@ order is open, fees, cancellation, and messages sent only for what really happen
 has made it useless. Once started, every new measure judges it again: heat less, pause, start again, stop. If the oven
 can't do what is asked, it falls back on full power.
 
+`examples/reactor.rs` is a toy nuclear plant: pumps that break, operators who don't check what the others do,
+an emergency stop. It shows how to keep a fact that breaks a rule: change the decision in the same step.
+
 ## Limits
 
 - **One lock** for the whole state. Readers run together, but a long read delays writers.

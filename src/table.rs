@@ -152,7 +152,7 @@ impl<T: Clone> TableTx<'_, T> {
     pub fn get(&self, i: usize) -> Option<&T> {
         self.table.get(i)
     }
-    /// All the rows, in order, to read them. To change some, go through their numbers.
+    /// All the rows, in order, to read them.
     pub fn iter(&self) -> std::slice::Iter<'_, T> {
         self.table.iter()
     }
@@ -166,6 +166,15 @@ impl<T: Clone> TableTx<'_, T> {
             journal.push(Undo::Set(i, row.clone()));
         }
         Some(row)
+    }
+    /// All the rows, in order, to change them. Each row met is copied to the journal, changed or not:
+    /// to change a few, go through their numbers.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let Table { rows, journal } = &mut *self.table;
+        rows.iter_mut().enumerate().map(|(i, row)| {
+            journal.push(Undo::Set(i, row.clone()));
+            row
+        })
     }
     /// Adds a row at the end, and returns its number.
     pub fn push(&mut self, row: T) -> usize {

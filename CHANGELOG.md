@@ -5,7 +5,8 @@
 - `Store`, with `atomic` and `read`
 - `Store::plan`: a change with fallbacks, `.or(..).or(..).run()`
 - `Table`, `Map`, `SortedMap` and `Value`, whose changes can be undone
+- `iter_mut` to change every row of a `Table`
 - `Rule`, for rows and for the whole state; an `Option` follows the rule of what it holds
 - `state!`, with `on_commit`
 - Examples: `market` (short), `orders` (a whole order book) and `oven` (an order that a surprise makes useless, before or
-  after it starts)
+  after it starts) and `reactor` (a toy nuclear plant)

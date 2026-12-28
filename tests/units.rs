@@ -215,3 +215,25 @@ fn a_value_may_be_absent_but_not_wrong() {
     set(None).unwrap();
     assert_eq!(s.read(|s| *s.value), None);
 }
+
+#[test]
+fn changing_every_row() {
+    let s = Store::new(S { table: table(&[2, 4, 6]), map: map(&[]), value: Value::default() }).unwrap();
+    let add = |by: [i32; 3]| {
+        s.atomic(|s| {
+            s.table[1].0 += 2; // a row already changed
+            s.table.iter_mut().zip(by).for_each(|(row, by)| row.0 += by);
+            Ok::<_, Broken>(())
+        })
+    };
+    add([2, 0, 4]).unwrap();
+    let rows = || s.read(|s| s.table.iter().map(|r| r.0).collect::<Vec<_>>());
+    assert_eq!(rows(), [4, 6, 10]);
+    // Every row is checked, and every row is undone.
+    for wrong in 0..3 {
+        let mut by = [2, 2, 2];
+        by[wrong] = 1;
+        assert_eq!(add(by).unwrap_err().rule(), "even");
+        assert_eq!(rows(), [4, 6, 10]);
+    }
+}
