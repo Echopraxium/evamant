@@ -1,13 +1,17 @@
 use crate::{Actions, Broken, Part, State};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockWriteGuard, TryLockError};
 
 /// A state shared between threads. See the [crate] documentation.
 pub struct Store<S> {
     state: RwLock<S>,
     /// Thread inside `atomic`, or 0. Only used to turn a deadlock into a panic.
     writer: AtomicUsize,
+    /// Threads waiting to change the state. New readers let them pass, by waiting for `door`: otherwise a
+    /// thread that reads in a loop takes the lock back before they wake up.
+    waiting: AtomicUsize,
+    door: Mutex<()>,
 }
 
 /// A number for each thread, never 0.
@@ -61,7 +65,12 @@ impl<S: State> Store<S> {
     /// Fails if a rule is broken already.
     pub fn new(state: S) -> Result<Self, Broken> {
         state.check_all()?;
-        Ok(Store { state: RwLock::new(state), writer: AtomicUsize::new(0) })
+        Ok(Store {
+            state: RwLock::new(state),
+            writer: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            door: Mutex::new(()),
+        })
     }
 
     /// Changes the state, whole or not at all.
@@ -116,7 +125,11 @@ impl<S: State> Store<S> {
     fn lock(&self) -> Attempt<'_, S> {
         self.not_inside();
         // Going on after a panic is right: the change in progress has been undone.
-        let state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = match self.state.try_write() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => self.wait_to_write(),
+        };
         self.writer.store(thread_id(), Relaxed);
         Attempt { state, writer: &self.writer, keep: false }
     }
@@ -128,12 +141,34 @@ impl<S: State> Store<S> {
     /// If called inside `atomic` on the same store. A `read` inside a `read` may block forever.
     pub fn read<R>(&self, f: impl FnOnce(&S) -> R) -> R {
         self.not_inside();
+        self.let_writers_pass();
         f(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Gives the state back.
     pub fn into_inner(self) -> S {
         self.state.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// If readers hold the lock, waits for those of the moment, not for those who come next.
+    fn wait_to_write(&self) -> RwLockWriteGuard<'_, S> {
+        if self.writer.load(Relaxed) != 0 {
+            return self.state.write().unwrap_or_else(PoisonError::into_inner);
+        }
+        self.waiting.fetch_add(1, Relaxed);
+        // One is enough to keep readers back; writers don't wait for each other here.
+        let door = self.door.try_lock();
+        let state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        drop(door);
+        self.waiting.fetch_sub(1, Relaxed);
+        state
+    }
+
+    /// Only a matter of speed: see `examples/delays.rs`.
+    fn let_writers_pass(&self) {
+        if self.waiting.load(Relaxed) > 0 {
+            drop(self.door.lock().unwrap_or_else(PoisonError::into_inner));
+        }
     }
 
     fn not_inside(&self) {

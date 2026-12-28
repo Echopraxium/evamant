@@ -101,6 +101,28 @@ can't do what is asked, it falls back on full power.
 `examples/reactor.rs` is a toy nuclear plant: pumps that break, operators who don't check what the others do,
 an emergency stop. It shows how to keep a fact that breaks a rule: change the decision in the same step.
 
+## With tokio
+
+Nothing special to do, and `evamant` needs no other crate. The closure given to `atomic` can't contain an
+`.await`, so the lock is never held while a task waits. After an `.await`, what was read before may be out of
+date: check it again inside `atomic`, or let the rules do it. See `tokio-example/`: a thousand tasks, a
+hundred seats.
+
+## On time?
+
+The lock is short, but it is a lock: a change waits for the others, and the system may stop a thread at the
+wrong moment. `examples/delays.rs` measures it, for a change of 2 rows among 100,000 (2-core Linux machine):
+
+| Meanwhile | half | 99.9 % | worst |
+|---|---|---|---|
+| nothing | 0.1 µs | 4 µs | 20 µs |
+| another thread changes non-stop | 0.7 µs | 40 µs | 1 ms |
+| another thread reads all the rows non-stop (13 µs each time) | 25 µs | 0.1 ms | 1 ms |
+| three threads change non-stop | 0.7 µs | up to 4 ms | 8 ms |
+
+Good for a server, a game, a control panel. Not for a loop that must never be late (sound, motors): keep that
+loop out of the store, and send it copies.
+
 ## Limits
 
 - **One lock** for the whole state. Readers run together, but a long read delays writers.

@@ -1,0 +1,12 @@
+# Apart, so that evamant itself needs nothing else, even for its tests.
+[package]
+name = "tokio-example"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+evamant = { path = ".." }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[workspace]

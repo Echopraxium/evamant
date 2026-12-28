@@ -1,0 +1,2 @@
+# These two only change how long a thread waits, which no test can see: examples/delays.rs measures it.
+exclude_re = ["wait_to_write", "let_writers_pass"]

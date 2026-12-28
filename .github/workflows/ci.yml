@@ -15,6 +15,20 @@ jobs:
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The same as `rust-version` in Cargo.toml.
+      - run: rustup toolchain install 1.74 --profile minimal
+      - run: cargo +1.74 test
+  tokio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo run --release
+        working-directory: tokio-example
   mutants:
     runs-on: ubuntu-latest
     steps:
