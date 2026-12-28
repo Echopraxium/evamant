@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (not published yet)
+## 0.1.0 (2026-12-28)
 
 - `Store`, with `atomic` and `read`
 - `Store::plan`: a change with fallbacks, `.or(..).or(..).run()`
