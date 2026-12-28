@@ -1,0 +1,18 @@
+[package]
+name = "evamant"
+version = "0.1.0"
+edition = "2021"
+authors = ["Echopraxium with the collaboration of Claude AI"]
+license = "MIT"
+description = "In-memory state shared between threads, changed all or nothing, with rules that can't be bypassed"
+repository = "https://github.com/Echopraxium/evamant"
+readme = "README.md"
+keywords = ["transaction", "rollback", "invariant", "state", "concurrency"]
+categories = ["concurrency", "data-structures"]
+exclude = [".github"]
+
+[dependencies]
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"

@@ -1,0 +1,93 @@
+# evamant
+
+In-memory state shared between threads, where **every change is kept whole or undone whole**, and
+where **rules declared once can't be bypassed**.
+
+The A, C and I of ACID. No D: nothing is saved to disk.
+
+```rust
+use evamant::{state, Broken, Map, Rule, Store, Value};
+
+#[derive(Clone)]
+struct Account { balance: i64 }
+
+impl Rule for Account {
+    fn check(&self) -> Result<(), &'static str> {
+        if self.balance >= 0 { Ok(()) } else { Err("no debt") }
+    }
+}
+
+state! {
+    struct Bank as BankTx {
+        accounts: Map<&'static str, Account>,
+        fees: Value<i64>,
+    }
+}
+impl Rule for Bank {}
+
+fn transfer(bank: &Store<Bank>, from: &str, to: &str, amount: i64) -> Result<(), Broken> {
+    bank.atomic(|b| {
+        b.accounts.get_mut(from).unwrap().balance -= amount + 1; // no check: the rule does it
+        b.accounts.get_mut(to).unwrap().balance += amount;
+        *b.fees += 1;
+        Ok(())
+    })
+}
+```
+
+If the balance would go below zero, `transfer` returns an error and nothing has changed: not the
+balances, not the fees. The same goes if the closure returns `Err`, or panics.
+
+## Why not a `Mutex`?
+
+A `Mutex` prevents two threads from changing the data at once. It does nothing if the code forgets a
+check, returns halfway through a change, or panics and leaves the data half changed.
+
+| | `Mutex<T>` | `evamant` |
+|---|---|---|
+| A check is forgotten | wrong data, silently | refused by the rule |
+| `return Err(..)` halfway | half a change stays | undone |
+| Panic halfway | half a change stays, lock poisoned | undone, store usable |
+| Messages and files | sent even if the change fails | wait in `on_commit` |
+
+It can't catch a rule that nobody declared, nor an operation that returns `Ok` halfway.
+
+## What it costs
+
+Old values go to a journal just before they change, and only changed rows are checked. The cost depends
+on what an operation changes, not on the size of the state. In `examples/market.rs`, a sale changing 2
+rows among 100,000 takes about 25 ns with one thread and 140 ns with four (2-core machine).
+
+```sh
+cargo run --release --example market
+```
+
+`examples/orders.rs` is a larger program: a station market with buy and sell orders, money held while an
+order is open, fees, cancellation, and messages sent only for what really happened.
+
+## Limits
+
+- **One lock** for the whole state. Readers run together, but a long read delays writers.
+- **Memory only.** Nothing is saved to disk.
+- Only the state is undone, not the outside world: use `on_commit`.
+- Rows must be `Clone`, and big rows cost more, since a changed row is copied whole.
+- Rows that change through `&self` (`Cell`, `Mutex`, atomics) escape the journal.
+
+## See also
+
+- [`stm`](https://crates.io/crates/stm): transactions that run side by side and retry, without rules.
+- [`ena`](https://crates.io/crates/ena): the journal used inside the Rust compiler.
+- [`imbl`](https://crates.io/crates/imbl): collections that are cheap to copy, better if long reads
+  must not delay writers.
+
+## The name
+
+*Adamant*: that never gives way, like the unbreakable stone of legends. Evamant is Adamant's sister.
+
+## Status
+
+Young. No `unsafe`, no dependency. Tested against a simple model with 60,000 random changes, and with
+[cargo-mutants](https://mutants.rs), which puts bugs in the library to see whether the tests notice:
+none goes unseen.
+
+Written by Echopraxium with the collaboration of Claude AI. MIT license.

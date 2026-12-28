@@ -1,0 +1,132 @@
+//! Each small function, one by one. Written with cargo-mutants, which found them untested.
+use evamant::{state, Broken, Map, Rule, Store, Table, Value};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct Even(i32);
+impl Rule for Even {
+    fn check(&self) -> Result<(), &'static str> {
+        if self.0 % 2 == 0 {
+            Ok(())
+        } else {
+            Err("even")
+        }
+    }
+}
+state! {
+    #[derive(Debug)]
+    struct S as STx { table: Table<Even>, map: Map<String, Even>, value: Value<Even> }
+}
+impl Rule for S {}
+
+fn map(rows: &[(&str, i32)]) -> Map<String, Even> {
+    rows.iter().map(|(k, v)| (k.to_string(), Even(*v))).collect()
+}
+fn table(rows: &[i32]) -> Table<Even> {
+    rows.iter().copied().map(Even).collect()
+}
+
+#[test]
+fn a_store_refuses_a_wrong_start_wherever_it_is() {
+    let try_new = |t: &[i32], m: i32, v: i32| {
+        Store::new(S { table: table(t), map: map(&[("k", m)]), value: Even(v).into() }).map(|_| ())
+    };
+    assert_eq!(try_new(&[2, 4], 6, 8), Ok(()));
+    for r in [try_new(&[2, 3], 6, 8), try_new(&[2, 4], 7, 8), try_new(&[2, 4], 6, 9)] {
+        assert_eq!(r.unwrap_err().rule(), "even");
+    }
+}
+
+#[test]
+fn reading_a_table() {
+    let (empty, t) = (Table::<Even>::new(), table(&[2, 4, 6]));
+    assert!(empty.is_empty() && !t.is_empty());
+    assert_eq!((empty.len(), t.len()), (0, 3));
+    assert_eq!((t.get(1), t.get(3), t[2]), (Some(&Even(4)), None, Even(6)));
+    assert_eq!(t.as_slice(), [Even(2), Even(4), Even(6)]);
+    assert_eq!((&t).into_iter().map(|r| r.0).sum::<i32>(), 12);
+    assert_eq!(format!("{t:?}"), "[Even(2), Even(4), Even(6)]");
+    assert!(t == table(&[2, 4, 6]) && t != table(&[2, 4]) && t != table(&[2, 4, 8]) && empty == Table::default());
+    assert_eq!(Vec::from(t), [Even(2), Even(4), Even(6)]);
+}
+
+#[test]
+fn reading_a_map() {
+    let (empty, m) = (Map::<String, Even>::new(), map(&[("a", 2), ("b", 4)]));
+    assert!(empty.is_empty() && !m.is_empty());
+    assert_eq!((empty.len(), m.len()), (0, 2));
+    assert_eq!((m.get("a"), m.get("z"), m["b"]), (Some(&Even(2)), None, Even(4)));
+    assert!(m.contains_key("a") && !m.contains_key("z"));
+    assert_eq!((&m).into_iter().map(|(k, v)| k.len() as i32 + v.0).sum::<i32>(), 8);
+    assert_eq!(format!("{:?}", map(&[("a", 2)])), r#"{"a": Even(2)}"#);
+    assert!(
+        m == map(&[("b", 4), ("a", 2)])
+            && m != map(&[("a", 2)])
+            && m != map(&[("a", 2), ("b", 6)])
+            && empty == Map::default()
+    );
+    assert_eq!(HashMap::from(m), HashMap::from([("a".to_string(), Even(2)), ("b".to_string(), Even(4))]));
+}
+
+#[test]
+fn reading_a_value() {
+    let v = Value::new(Even(2));
+    assert!(v == Value::from(Even(2)) && v != Value::new(Even(4)));
+    assert_eq!((format!("{v:?}"), v.0, v.into_inner()), ("Even(2)".into(), 2, Even(2)));
+}
+
+#[test]
+fn reading_in_the_middle_of_a_change() {
+    let s = Store::new(S { table: table(&[]), map: map(&[]), value: Value::default() }).unwrap();
+    s.atomic(|s| {
+        assert!(s.table.is_empty() && s.map.is_empty());
+        assert_eq!((s.table.len(), s.map.len()), (0, 0));
+        assert_eq!((s.table.push(Even(2)), s.table.push(Even(4))), (0, 1));
+        s.map.insert("a".into(), Even(6));
+        s.map.insert("b".into(), Even(8));
+        assert!(!s.table.is_empty() && !s.map.is_empty());
+        assert_eq!((s.table.len(), s.map.len()), (2, 2));
+        assert_eq!((s.table.get(1), s.table.get(2), s.table[0]), (Some(&Even(4)), None, Even(2)));
+        assert!(s.table.get_mut(2).is_none() && s.map.get_mut("z").is_none());
+        assert_eq!((s.map.get("a"), s.map.get("z")), (Some(&Even(6)), None));
+        assert!(s.map.contains_key("a") && !s.map.contains_key("z"));
+        assert_eq!(s.table.iter().map(|r| r.0).sum::<i32>() + s.map.iter().map(|(_, r)| r.0).sum::<i32>(), 20);
+        *s.value = Even(10);
+        assert_eq!(*s.value, Even(10));
+        Ok::<_, Broken>(())
+    })
+    .unwrap();
+    assert!(format!("{s:?}").starts_with("Store(S { table: [Even(2), Even(4)]"));
+}
+
+#[test]
+#[should_panic(expected = "no row 3 in a table of 1")]
+fn changing_a_missing_row_panics() {
+    let s = Store::new(S { table: table(&[2]), map: map(&[]), value: Value::default() }).unwrap();
+    let _ = s.atomic(|s| {
+        s.table[3] = Even(2);
+        Ok::<_, Broken>(())
+    });
+}
+
+/// The journal is emptied after each change: an old one is neither undone nor checked again.
+#[test]
+fn each_change_starts_afresh() {
+    let s = Store::new(S { table: table(&[2]), map: map(&[("a", 2)]), value: Even(2).into() }).unwrap();
+    s.atomic(|s| {
+        s.table[0] = Even(4);
+        s.map.insert("a".into(), Even(4));
+        *s.value = Even(4);
+        Ok::<_, Broken>(())
+    })
+    .unwrap();
+    let r = s.atomic(|s| {
+        s.table[0] = Even(6);
+        s.map.remove("a");
+        *s.value = Even(5);
+        Ok::<_, Broken>(())
+    });
+    assert_eq!(r.unwrap_err().to_string(), "rule broken: even");
+    let s = s.into_inner();
+    assert_eq!((s.table[0], s.map["a"], *s.value), (Even(4), Even(4), Even(4)));
+}
