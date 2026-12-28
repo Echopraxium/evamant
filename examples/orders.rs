@@ -1,5 +1,6 @@
 //! The market of a space station: buy and sell orders, money and goods held while an order is open,
-//! fees, cancellation. Four traders at once.
+//! fees, cancellation. An order can also be refused because the market can't fill it, because its price
+//! is out of range, or because someone was faster. Four traders at once.
 //!
 //! No function below checks a balance or a stock. The rules do, and undo the whole operation.
 //!
@@ -60,6 +61,9 @@ state! {
         traders: Table<Trader>,
         orders: Map<u64, Order>,
         last_order: Value<u64>,
+        /// Number and price of the last sale.
+        last_sale: Value<u64>,
+        last_price: Value<i64>,
         fees: Value<i64>,
     }
 }
@@ -69,6 +73,9 @@ impl Rule for Station {}
 enum Error {
     NoSuchOrder,
     NotYours,
+    NotEnoughOnMarket,
+    PriceOutOfRange,
+    TooLate,
     Rule(Broken),
 }
 impl From<Broken> for Error {
@@ -81,6 +88,9 @@ impl fmt::Display for Error {
         match self {
             Error::NoSuchOrder => f.write_str("no such order"),
             Error::NotYours => f.write_str("this order is not yours"),
+            Error::NotEnoughOnMarket => f.write_str("not enough on the market, nothing traded"),
+            Error::PriceOutOfRange => f.write_str("price too far from the last sale"),
+            Error::TooLate => f.write_str("too late, the market has moved"),
             Error::Rule(b) => b.fmt(f),
         }
     }
@@ -92,6 +102,15 @@ struct Sale {
     price: i64,
 }
 
+/// When to refuse an order, whatever its owner can afford.
+#[derive(Clone, Copy, Default)]
+struct Terms {
+    /// Trade the whole quantity at once, or nothing.
+    whole: bool,
+    /// Number of the last sale when the decision was taken. Refuse if there has been another since.
+    seen: Option<u64>,
+}
+
 /// Trades with the best orders of the other side, then opens an order for the rest.
 /// Returns its number, if there is a rest.
 fn place(
@@ -101,8 +120,18 @@ fn place(
     side: Side,
     price: i64,
     goods: i64,
+    terms: Terms,
 ) -> Result<Option<u64>, Error> {
     station.atomic(|s| {
+        // Nobody else can act between this check and the end: the first signal wins, the others fail.
+        if terms.seen.is_some_and(|seen| seen != *s.last_sale) {
+            return Err(Error::TooLate);
+        }
+        // Not a rule: an old order may stay open while the market moves away from its price.
+        let last = *s.last_price;
+        if last > 0 && !(last / 2..=last * 2).contains(&price) {
+            return Err(Error::PriceOutOfRange);
+        }
         let fee = price * goods / 100;
         s.traders[me].money -= fee;
         *s.fees += fee;
@@ -118,6 +147,9 @@ fn place(
         }
         if left == 0 {
             return Ok(None);
+        }
+        if terms.whole {
+            return Err(Error::NotEnoughOnMarket); // the sales made above are undone, and never announced
         }
         let money = match side {
             Side::Buy => {
@@ -156,6 +188,8 @@ fn trade(s: &mut StationTx, sales: &mpsc::Sender<Sale>, me: usize, id: u64, want
     s.traders[seller].money += goods * price - tax;
     s.traders[buyer].goods += goods;
     *s.fees += tax;
+    *s.last_sale += 1;
+    *s.last_price = price;
     // Sent only if the whole operation is kept.
     let sales = sales.clone();
     s.on_commit(move || drop(sales.send(Sale { goods, price })));
@@ -187,20 +221,46 @@ fn totals(s: &Station) -> (i64, i64) {
 
 fn main() {
     let traders = vec![Trader { money: 5_000_000, goods: 5_000 }; 4];
-    let station =
-        Store::new(Station { traders: traders.into(), orders: Map::new(), last_order: 0.into(), fees: 0.into() })
-            .unwrap();
+    let station = Store::new(Station {
+        traders: traders.into(),
+        orders: Map::new(),
+        last_order: 0.into(),
+        last_sale: 0.into(),
+        last_price: 0.into(),
+        fees: 0.into(),
+    })
+    .unwrap();
     let start = station.read(totals);
     let (sales, received) = mpsc::channel();
 
     // Step by step.
-    let id = place(&station, &sales, 0, Side::Sell, 50, 10).unwrap().unwrap();
-    println!("trader 1 cancels it:      {}", cancel(&station, 1, id).unwrap_err());
-    println!("trader 1 buys 1,000,000:  {}", place(&station, &sales, 1, Side::Buy, 60, 1_000_000).unwrap_err());
-    println!("order still there:        {}", station.read(|s| s.orders[&id].left == 10));
-    println!("trader 1 buys 4:          {:?}", place(&station, &sales, 1, Side::Buy, 60, 4).unwrap());
-    println!("left in the order:        {}", station.read(|s| s.orders[&id].left));
+    let any = Terms::default();
+    let id = place(&station, &sales, 0, Side::Sell, 50, 10, any).unwrap().unwrap();
+    println!("trader 1 cancels it:       {}", cancel(&station, 1, id).unwrap_err());
+    println!("trader 1 buys 1,000,000:   {}", place(&station, &sales, 1, Side::Buy, 60, 1_000_000, any).unwrap_err());
+    let whole = Terms { whole: true, ..any };
+    println!("buys 11 or nothing:        {}", place(&station, &sales, 1, Side::Buy, 60, 11, whole).unwrap_err());
+    println!("the 10 are still there:    {}", station.read(|s| s.orders[&id].left == 10 && *s.last_sale == 0));
+    println!("buys 4 or nothing:         {:?}", place(&station, &sales, 1, Side::Buy, 60, 4, whole).unwrap());
+    println!("buys at 101, last sale 50: {}", place(&station, &sales, 1, Side::Buy, 101, 1, any).unwrap_err());
     cancel(&station, 0, id).unwrap();
+
+    // Three traders see the same bargain at the same time, 2,000 times over. Only one may take it.
+    let mut taken = [0; 3];
+    for _ in 0..2000 {
+        let id = place(&station, &sales, 0, Side::Sell, 50, 3, any).unwrap().unwrap();
+        let signal = Terms { seen: Some(station.read(|s| *s.last_sale)), whole: true };
+        let winners = thread::scope(|scope| {
+            let (station, sales) = (&station, &sales);
+            let tasks = [1, 2, 3].map(|me| scope.spawn(move || place(station, sales, me, Side::Buy, 50, 1, signal)));
+            tasks.map(|t| t.join().unwrap())
+        });
+        assert_eq!(winners.iter().filter(|w| w.is_ok()).count(), 1);
+        assert_eq!(winners.iter().filter(|w| matches!(w, Err(Error::TooLate))).count(), 2);
+        winners.iter().zip(&mut taken).for_each(|(w, t)| *t += w.is_ok() as u32);
+        cancel(&station, 0, id).unwrap();
+    }
+    println!("same signal, 3 traders:    exactly one winner each time, {taken:?} over 2000 rounds");
 
     // All at once.
     const TURNS: usize = 50_000;
@@ -216,7 +276,8 @@ fn main() {
                         let (a, price, goods) =
                             ((x >> 60) as u32, 40 + (x >> 33) as i64 % 20, 1 + (x >> 45) as i64 % 30);
                         let side = if a % 2 == 0 { Side::Buy } else { Side::Sell };
-                        match place(station, &sales, me, side, price, goods) {
+                        let terms = Terms { whole: turn % 10 == 0, seen: None };
+                        match place(station, &sales, me, side, price, goods, terms) {
                             Ok(id) => mine.extend(id),
                             Err(_) => refused += 1,
                         }
