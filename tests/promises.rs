@@ -1,7 +1,7 @@
 //! The promises of the crate, one by one, then against a simple model.
 #![allow(clippy::type_complexity)]
-use evamant::{state, Broken, Map, Rule, Store, Table, Value};
-use std::collections::HashMap;
+use evamant::{state, Broken, Map, Rule, SortedMap, Store, Table, Value};
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{
     atomic::{AtomicU32, Ordering::SeqCst},
@@ -366,4 +366,58 @@ fn threads_never_see_a_change_in_progress() {
         }
     });
     assert_eq!(s.read(sum), total);
+}
+
+state! {
+    struct Ordered as OrderedTx { rows: SortedMap<u8, Small> }
+}
+impl Rule for Ordered {}
+
+/// 60,000 random changes to a sorted map, compared with a copy of all of it.
+#[test]
+fn random_changes_to_a_sorted_map() {
+    let mut x = 0x2545F4914F6CDD1Du64;
+    let mut rnd = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 20) as usize % n
+    };
+    let s = Store::new(Ordered { rows: SortedMap::new() }).unwrap();
+    let (mut model, mut kept, mut undone) = (BTreeMap::<u8, i64>::new(), 0, 0);
+    for _ in 0..60_000 {
+        let (mut m, fail) = (model.clone(), rnd(5) == 0);
+        let r = s.atomic(|s| {
+            for _ in 0..rnd(9) {
+                let (k, v) = (rnd(12) as u8, if rnd(25) == 0 { 100 } else { rnd(100) as i64 });
+                match rnd(5) {
+                    0 | 1 => assert_eq!(s.rows.insert(k, Small(v)).map(|r| r.0), m.insert(k, v)),
+                    2 => assert_eq!(s.rows.remove(&k).map(|r| r.0), m.remove(&k)),
+                    3 => assert_eq!(s.rows.first().map(|(k, r)| (*k, r.0)), m.first_key_value().map(|(k, v)| (*k, *v))),
+                    _ => {
+                        let (a, b) = (s.rows.get_mut(&k), m.get_mut(&k));
+                        assert_eq!(a.is_some(), b.is_some());
+                        if let (Some(a), Some(b)) = (a, b) {
+                            a.0 = v;
+                            *b = v;
+                        }
+                    }
+                }
+            }
+            if fail {
+                Err(Error::Mine)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(r.is_ok(), !fail && m.values().all(|v| (0..100).contains(v)));
+        if r.is_ok() {
+            model = m;
+            kept += 1;
+        } else {
+            undone += 1;
+        }
+        s.read(|s| assert!(s.rows.iter().map(|(k, r)| (*k, r.0)).eq(model.iter().map(|(k, v)| (*k, *v)))));
+    }
+    assert!(kept > 10_000 && undone > 10_000, "weak test: {kept} {undone}");
 }

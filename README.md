@@ -62,6 +62,13 @@ rows among 100,000 takes about 25 ns with one thread and 140 ns with four (2-cor
 cargo run --release --example market
 ```
 
+| To keep | Use | Like |
+|---|---|---|
+| rows in order, found by number | `Table` | `Vec` |
+| rows found by key | `Map` | `HashMap` |
+| rows sorted by key: first, last, ranges | `SortedMap` | `BTreeMap` |
+| a single value | `Value` | the value |
+
 `examples/orders.rs` is a larger program: a station market with buy and sell orders, money held while an
 order is open, fees, cancellation, and messages sent only for what really happened.
 

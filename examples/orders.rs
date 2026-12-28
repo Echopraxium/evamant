@@ -5,10 +5,10 @@
 //! No function below checks a balance or a stock. The rules do, and undo the whole operation.
 //!
 //! cargo run --release --example orders
-use evamant::{state, Broken, Map, Rule, Store, Table, Value};
+use evamant::{state, Broken, Rule, SortedMap, Store, Table, Value};
 use std::{fmt, sync::mpsc, thread, time::Instant};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Side {
     Buy,
     Sell,
@@ -29,6 +29,15 @@ impl Rule for Trader {
         }
         Ok(())
     }
+}
+
+/// Key of an order. Sorted, the best order of each side comes first, then the oldest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Id {
+    side: Side,
+    /// The price to sell; its opposite to buy, since the highest is the best.
+    rank: i64,
+    number: u64,
 }
 
 /// An open order. It holds what its owner has promised: money to buy, or goods to sell.
@@ -59,7 +68,7 @@ impl Rule for Order {
 state! {
     struct Station as StationTx {
         traders: Table<Trader>,
-        orders: Map<u64, Order>,
+        orders: SortedMap<Id, Order>,
         last_order: Value<u64>,
         /// Number and price of the last sale.
         last_sale: Value<u64>,
@@ -121,7 +130,7 @@ fn place(
     price: i64,
     goods: i64,
     terms: Terms,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<Id>, Error> {
     station.atomic(|s| {
         // Nobody else can act between this check and the end: the first signal wins, the others fail.
         if terms.seen.is_some_and(|seen| seen != *s.last_sale) {
@@ -137,11 +146,12 @@ fn place(
         *s.fees += fee;
         let mut left = goods;
         while left > 0 {
-            let good = |o: &Order| {
-                o.side != side && o.owner != me && if side == Side::Buy { o.price <= price } else { o.price >= price }
-            };
-            let best = s.orders.iter().filter(|(_, o)| good(o));
-            let best = best.min_by_key(|(id, o)| (if side == Side::Buy { o.price } else { -o.price }, **id));
+            // From the best of the other side, up to my price. Usually, the first one is right.
+            let other = if side == Side::Buy { Side::Sell } else { Side::Buy };
+            let limit = if side == Side::Buy { price } else { -price };
+            let first = Id { side: other, rank: i64::MIN, number: 0 };
+            let last = Id { side: other, rank: limit, number: u64::MAX };
+            let best = s.orders.range(first..=last).find(|(_, o)| o.owner != me);
             let Some((&id, _)) = best else { break };
             left -= trade(s, sales, me, id, left);
         }
@@ -162,14 +172,14 @@ fn place(
             }
         };
         *s.last_order += 1;
-        let id = *s.last_order;
+        let id = Id { side, rank: if side == Side::Buy { -price } else { price }, number: *s.last_order };
         s.orders.insert(id, Order { owner: me, side, price, left, money });
         Ok(Some(id))
     })
 }
 
 /// Trades with one open order, and returns the quantity. Part of a larger change.
-fn trade(s: &mut StationTx, sales: &mpsc::Sender<Sale>, me: usize, id: u64, wanted: i64) -> i64 {
+fn trade(s: &mut StationTx, sales: &mpsc::Sender<Sale>, me: usize, id: Id, wanted: i64) -> i64 {
     let order = s.orders.get_mut(&id).expect("just found");
     let (goods, price, other, side) = (wanted.min(order.left), order.price, order.owner, order.side);
     // What the order promised comes out of the order; the rest, out of my pocket.
@@ -197,7 +207,7 @@ fn trade(s: &mut StationTx, sales: &mpsc::Sender<Sale>, me: usize, id: u64, want
 }
 
 /// Gives back what the order holds. The fee is lost.
-fn cancel(station: &Store<Station>, me: usize, id: u64) -> Result<(), Error> {
+fn cancel(station: &Store<Station>, me: usize, id: Id) -> Result<(), Error> {
     station.atomic(|s| {
         let order = s.orders.remove(&id).ok_or(Error::NoSuchOrder)?;
         if order.owner != me {
@@ -213,7 +223,7 @@ fn cancel(station: &Store<Station>, me: usize, id: u64) -> Result<(), Error> {
 
 /// All the money and all the goods, wherever they are.
 fn totals(s: &Station) -> (i64, i64) {
-    let held = |(_, o): (&u64, &Order)| if o.side == Side::Sell { o.left } else { 0 };
+    let held = |(_, o): (&Id, &Order)| if o.side == Side::Sell { o.left } else { 0 };
     let money =
         s.traders.iter().map(|t| t.money).sum::<i64>() + s.orders.iter().map(|(_, o)| o.money).sum::<i64>() + *s.fees;
     (money, s.traders.iter().map(|t| t.goods).sum::<i64>() + s.orders.iter().map(held).sum::<i64>())
@@ -223,7 +233,7 @@ fn main() {
     let traders = vec![Trader { money: 5_000_000, goods: 5_000 }; 4];
     let station = Store::new(Station {
         traders: traders.into(),
-        orders: Map::new(),
+        orders: SortedMap::new(),
         last_order: 0.into(),
         last_sale: 0.into(),
         last_price: 0.into(),

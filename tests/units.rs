@@ -1,6 +1,6 @@
 //! Each small function, one by one. Written with cargo-mutants, which found them untested.
-use evamant::{state, Broken, Map, Rule, Store, Table, Value};
-use std::collections::HashMap;
+use evamant::{state, Broken, Map, Rule, SortedMap, Store, Table, Value};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 struct Even(i32);
@@ -19,6 +19,15 @@ state! {
 }
 impl Rule for S {}
 
+state! {
+    #[derive(Debug)]
+    struct O as OTx { rows: SortedMap<String, Even> }
+}
+impl Rule for O {}
+
+fn sorted(rows: &[(&str, i32)]) -> SortedMap<String, Even> {
+    rows.iter().map(|(k, v)| (k.to_string(), Even(*v))).collect()
+}
 fn map(rows: &[(&str, i32)]) -> Map<String, Even> {
     rows.iter().map(|(k, v)| (k.to_string(), Even(*v))).collect()
 }
@@ -66,6 +75,64 @@ fn reading_a_map() {
             && empty == Map::default()
     );
     assert_eq!(HashMap::from(m), HashMap::from([("a".to_string(), Even(2)), ("b".to_string(), Even(4))]));
+}
+
+#[test]
+fn reading_a_sorted_map() {
+    let (empty, m) = (SortedMap::<String, Even>::new(), sorted(&[("a", 2), ("b", 4)]));
+    assert!(empty.is_empty() && !m.is_empty());
+    assert_eq!((empty.len(), m.len()), (0, 2));
+    assert_eq!((m.get("a"), m.get("z"), m["b"]), (Some(&Even(2)), None, Even(4)));
+    assert!(m.contains_key("a") && !m.contains_key("z"));
+    assert_eq!((&m).into_iter().map(|(k, v)| k.len() as i32 + v.0).sum::<i32>(), 8);
+    assert_eq!(format!("{:?}", sorted(&[("a", 2)])), r#"{"a": Even(2)}"#);
+    assert!(
+        m == sorted(&[("b", 4), ("a", 2)])
+            && m != sorted(&[("a", 2)])
+            && m != sorted(&[("a", 2), ("b", 6)])
+            && empty == SortedMap::default()
+    );
+    assert_eq!(BTreeMap::from(m), BTreeMap::from([("a".to_string(), Even(2)), ("b".to_string(), Even(4))]));
+}
+
+#[test]
+fn a_sorted_map_is_in_order() {
+    let m = sorted(&[("d", 8), ("a", 2), ("c", 6), ("b", 4)]);
+    let keys = |r: std::collections::btree_map::Range<'_, String, Even>| r.map(|(k, _)| k.as_str()).collect::<String>();
+    assert_eq!(m.iter().map(|(k, _)| k.as_str()).collect::<String>(), "abcd");
+    assert_eq!((m.first().unwrap().1, m.last().unwrap().1), (&Even(2), &Even(8)));
+    assert_eq!(
+        (keys(m.range("b".to_string()..)), keys(m.range("b".to_string().."d".to_string()))),
+        ("bcd".into(), "bc".into())
+    );
+    assert!(SortedMap::<String, Even>::new().first().is_none());
+    let s = Store::new(O { rows: m }).unwrap();
+    s.atomic(|s| {
+        assert_eq!((s.rows.first().unwrap().1, s.rows.last().unwrap().1), (&Even(2), &Even(8)));
+        s.rows.remove("a");
+        s.rows.insert("e".into(), Even(10));
+        assert_eq!((s.rows.first().unwrap().1, s.rows.last().unwrap().1), (&Even(4), &Even(10)));
+        assert_eq!(keys(s.rows.range("c".to_string()..)), "cde");
+        Ok::<_, Broken>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_sorted_map_in_the_middle_of_a_change() {
+    let s = Store::new(O { rows: sorted(&[]) }).unwrap();
+    s.atomic(|s| {
+        assert!(s.rows.is_empty() && s.rows.first().is_none() && s.rows.last().is_none());
+        s.rows.insert("a".into(), Even(2));
+        s.rows.insert("b".into(), Even(4));
+        assert!(!s.rows.is_empty() && s.rows.len() == 2);
+        assert_eq!((s.rows.get("a"), s.rows.get("z")), (Some(&Even(2)), None));
+        assert!(s.rows.contains_key("a") && !s.rows.contains_key("z") && s.rows.get_mut("z").is_none());
+        assert_eq!(s.rows.iter().map(|(_, r)| r.0).sum::<i32>(), 6);
+        Ok::<_, Broken>(())
+    })
+    .unwrap();
+    assert_eq!(Store::new(O { rows: sorted(&[("a", 1)]) }).unwrap_err().rule(), "even");
 }
 
 #[test]

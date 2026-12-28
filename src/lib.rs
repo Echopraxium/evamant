@@ -64,11 +64,13 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod map;
+mod sorted;
 mod store;
 mod table;
 mod value;
 
 pub use map::{Map, MapTx};
+pub use sorted::{SortedMap, SortedMapTx};
 pub use store::Store;
 pub use table::{Table, TableTx};
 pub use value::{Value, ValueTx};
@@ -127,7 +129,7 @@ impl fmt::Display for Broken {
 }
 impl std::error::Error for Broken {}
 
-/// Something whose changes can be undone: [`Table`], [`Map`], [`Value`], and what [`state!`] defines.
+/// Something whose changes can be undone: [`Table`], [`Map`], [`SortedMap`], [`Value`], and what [`state!`] defines.
 ///
 /// Not meant to be implemented by hand: a mistake here breaks the promises of the crate.
 pub trait Part {
@@ -174,7 +176,7 @@ pub type Actions = Vec<Box<dyn FnOnce()>>;
 /// impl Rule for Game {} // or a rule about the whole state, checked at every change
 /// ```
 ///
-/// Every field is a [`Table`], a [`Map`], a [`Value`], or another state. Anything else does not
+/// Every field is a [`Table`], a [`Map`], a [`SortedMap`], a [`Value`], or another state. Anything else does not
 /// compile, because it could not be undone.
 ///
 /// Inside [`Store::atomic`], the closure receives `&mut GameTx`, with the same fields and one method:
