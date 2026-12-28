@@ -4,6 +4,7 @@
 
 - `Store`, with `atomic` and `read`
 - `Table`, `Map`, `SortedMap` and `Value`, whose changes can be undone
-- `Rule`, for rows and for the whole state
+- `Rule`, for rows and for the whole state; an `Option` follows the rule of what it holds
 - `state!`, with `on_commit`
-- Examples: `market` (short), `orders` (a whole order book) and `oven` (an order made useless by a surprise)
+- Examples: `market` (short), `orders` (a whole order book) and `oven` (an order that a surprise makes useless, before or
+  after it starts)

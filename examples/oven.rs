@@ -2,7 +2,8 @@
 //! of heat gets there first.
 //!
 //! An order says what it wants (a temperature, and when), not what to do (30 % more power). So it can be
-//! judged again at the moment it is applied, on the latest measure.
+//! judged again at the moment it is applied, on the latest measure. Then it stays open, and every new
+//! measure judges it again: heat less, pause, start again, stop.
 //!
 //! cargo run --example oven
 use evamant::{state, Broken, Rule, Store, Value};
@@ -31,11 +32,13 @@ impl Rule for Power {
 }
 
 state! {
-    struct Oven as OvenTx { measure: Value<Measure>, power: Value<Power> }
+    struct Oven as OvenTx { measure: Value<Measure>, power: Value<Power>, order: Value<Option<Order>> }
 }
 impl Rule for Oven {}
+impl Rule for Order {}
 
 /// "Be at `goal` degrees in `minutes`."
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Order {
     goal: f64,
     minutes: f64,
@@ -56,7 +59,7 @@ impl From<Broken> for Refused {
 /// Degrees per minute gained with 1 % more power.
 const GAIN: f64 = 0.12;
 
-/// Raises the power by what is missing, no more. Returns the new power.
+/// Opens an order, and raises the power by what is missing, no more. Returns the new power.
 fn heat(oven: &Store<Oven>, order: &Order) -> Result<f64, Refused> {
     oven.atomic(|o| {
         // No measure can arrive between this forecast and the change of power.
@@ -66,8 +69,68 @@ fn heat(oven: &Store<Oven>, order: &Order) -> Result<f64, Refused> {
             return Err(Refused::Useless);
         }
         o.power.0 += missing / order.minutes / GAIN;
+        *o.order = Some(*order);
         Ok(o.power.0)
     })
+}
+
+#[derive(Debug, PartialEq)]
+enum Now {
+    NoOrder,
+    /// Heating, at this power.
+    Heat(f64),
+    /// The surprise does the work. The order stays open, in case it stops.
+    Pause,
+    /// Full power, and still not enough.
+    Late,
+    Done,
+}
+
+/// Records the measure of a new minute, and judges the open order again.
+fn measured(oven: &Store<Oven>, measure: Measure) -> Result<Now, Broken> {
+    oven.atomic(|o| {
+        *o.measure = measure;
+        let Some(order) = *o.order else { return Ok(Now::NoOrder) };
+        if measure.temperature >= order.goal {
+            *o.order = None;
+            o.power.0 = 0.0;
+            return Ok(Now::Done);
+        }
+        let minutes = (order.minutes - 1.0).max(1.0);
+        *o.order = Some(Order { minutes, ..order });
+        let missing = order.goal - (measure.temperature + measure.speed * minutes);
+        let power = o.power.0 + missing / minutes / GAIN;
+        // Limited here, not refused by the rule: a refusal would undo the measure too.
+        o.power.0 = power.clamp(0.0, 100.0);
+        Ok(match power {
+            p if p <= 0.0 => Now::Pause,
+            p if p > 100.0 => Now::Late,
+            p => Now::Heat(p),
+        })
+    })
+}
+
+/// A small oven that loses heat, and a source that nobody expected from minute 3 to minute 6.
+fn surprise_on_the_way(source: f64) -> Vec<Now> {
+    let mut now = Measure { temperature: 60.0, speed: 0.0 };
+    let oven = Store::new(Oven { measure: now.into(), power: Power(20.0).into(), order: None.into() }).unwrap();
+    heat(&oven, &Order { goal: 80.0, minutes: 10.0 }).unwrap();
+    let mut seen = vec![];
+    for minute in 1..=15 {
+        let surprise = if (3..=6).contains(&minute) { source } else { 0.0 };
+        let power = oven.read(|o| o.power.0);
+        now.speed = GAIN * power + surprise - 0.06 * (now.temperature - 20.0);
+        now.temperature += now.speed;
+        let state = measured(&oven, now).unwrap();
+        println!("  minute {minute:2}: {:.1} degrees, {state:.0?}", now.temperature);
+        let done = state == Now::Done;
+        seen.push(state);
+        if done {
+            assert_eq!(measured(&oven, now).unwrap(), Now::NoOrder);
+            break;
+        }
+    }
+    seen
 }
 
 fn main() {
@@ -81,7 +144,7 @@ fn main() {
     ];
     for (surprise, temperature, speed, expected) in cases {
         let start = Measure { temperature: 60.0, speed: 1.0 };
-        let oven = Store::new(Oven { measure: start.into(), power: Power(20.0).into() }).unwrap();
+        let oven = Store::new(Oven { measure: start.into(), power: Power(20.0).into(), order: None.into() }).unwrap();
         oven.atomic(|o| {
             *o.measure = Measure { temperature, speed };
             Ok::<_, Broken>(())
@@ -95,4 +158,14 @@ fn main() {
             oven.read(|o| assert_eq!(*o.power, Power(20.0)));
         }
     }
+
+    println!("a weak source on the way:");
+    let seen = surprise_on_the_way(1.0);
+    assert!(!seen.contains(&Now::Pause) && seen.contains(&Now::Done));
+
+    println!("a strong source on the way:");
+    let seen = surprise_on_the_way(5.0);
+    let pause = seen.iter().position(|n| *n == Now::Pause).unwrap();
+    assert!(seen[pause..].iter().any(|n| matches!(n, Now::Heat(_))), "starts again after the source");
+    assert_eq!(seen.last(), Some(&Now::Done));
 }

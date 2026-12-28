@@ -73,7 +73,7 @@ cargo run --release --example market
 order is open, fees, cancellation, and messages sent only for what really happened.
 
 `examples/oven.rs` is a short one: an order to heat, judged again when it is applied, and refused if a surprise
-has made it useless.
+has made it useless. Once started, every new measure judges it again: heat less, pause, start again, stop.
 
 ## Limits
 

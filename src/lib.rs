@@ -112,6 +112,13 @@ no_rule!(
     &'static str
 );
 
+/// Nothing breaks no rule; something respects its own.
+impl<T: Rule> Rule for Option<T> {
+    fn check(&self) -> Result<(), &'static str> {
+        self.as_ref().map_or(Ok(()), T::check)
+    }
+}
+
 /// A rule was broken, so the change was undone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Broken(&'static str);

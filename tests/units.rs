@@ -197,3 +197,21 @@ fn each_change_starts_afresh() {
     let s = s.into_inner();
     assert_eq!((s.table[0], s.map["a"], *s.value), (Even(4), Even(4), Even(4)));
 }
+
+#[test]
+fn a_value_may_be_absent_but_not_wrong() {
+    state! { struct Maybe as MaybeTx { value: Value<Option<Even>> } }
+    impl Rule for Maybe {}
+    let s = Store::new(Maybe { value: None.into() }).unwrap();
+    let set = |v| {
+        s.atomic(|s| {
+            *s.value = v;
+            Ok::<_, Broken>(())
+        })
+    };
+    set(Some(Even(2))).unwrap();
+    assert_eq!(set(Some(Even(3))).unwrap_err().rule(), "even");
+    assert_eq!(s.read(|s| *s.value), Some(Even(2)));
+    set(None).unwrap();
+    assert_eq!(s.read(|s| *s.value), None);
+}
