@@ -144,7 +144,8 @@ loop out of the store, and send it copies.
 
 ## The name
 
-*Adamant*: that never gives way, like the unbreakable stone of legends. Evamant is Adamant's sister.
+*Adamant*: the unbreakable stone of legends, from a Greek word for "untamed". It starts with Adam, so this one
+starts with Eve.
 
 ## Status
 
