@@ -72,6 +72,9 @@ cargo run --release --example market
 `examples/orders.rs` is a larger program: a station market with buy and sell orders, money held while an
 order is open, fees, cancellation, and messages sent only for what really happened.
 
+`examples/oven.rs` is a short one: an order to heat, judged again when it is applied, and refused if a surprise
+has made it useless.
+
 ## Limits
 
 - **One lock** for the whole state. Readers run together, but a long read delays writers.
