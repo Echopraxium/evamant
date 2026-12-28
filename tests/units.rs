@@ -193,7 +193,7 @@ fn each_change_starts_afresh() {
         *s.value = Even(5);
         Ok::<_, Broken>(())
     });
-    assert_eq!(r.unwrap_err().to_string(), "rule broken: even");
+    assert_eq!(r.unwrap_err().to_string(), "rule broken: even, in value");
     let s = s.into_inner();
     assert_eq!((s.table[0], s.map["a"], *s.value), (Even(4), Even(4), Even(4)));
 }
@@ -236,4 +236,88 @@ fn changing_every_row() {
         assert_eq!(add(by).unwrap_err().rule(), "even");
         assert_eq!(rows(), [4, 6, 10]);
     }
+}
+
+/// A broken rule says where, however deep, and why, at the start and in a change.
+#[test]
+fn a_broken_rule_says_where_and_why() {
+    #[derive(Clone)]
+    struct Low(i32);
+    impl Rule for Low {
+        fn check(&self) -> Result<(), &'static str> {
+            if self.0 < 10 {
+                Ok(())
+            } else {
+                Err("low")
+            }
+        }
+        fn details(&self) -> Option<String> {
+            Some(format!("{} is not under 10", self.0))
+        }
+    }
+    state! { struct Deep as DeepTx {
+        table: Table<Low>, map: Map<char, Low>, sorted: SortedMap<(u8, u8), Low>, value: Value<Option<Low>>,
+    } }
+    impl Rule for Deep {
+        fn check(&self) -> Result<(), &'static str> {
+            if self.table.len() < 4 {
+                Ok(())
+            } else {
+                Err("short")
+            }
+        }
+        fn details(&self) -> Option<String> {
+            Some(format!("{} rows", self.table.len()))
+        }
+    }
+    state! { struct Middle as MiddleTx { deep: Deep } }
+    impl Rule for Middle {}
+    state! { struct Top as TopTx { middle: Middle, count: Value<i32> } }
+    impl Rule for Top {
+        fn check(&self) -> Result<(), &'static str> {
+            if *self.count == 0 {
+                Ok(())
+            } else {
+                Err("none")
+            }
+        }
+    }
+    let top = |table: [i32; 3], map, sorted, value, count| {
+        let deep = Deep {
+            table: table.map(Low).into_iter().collect(),
+            map: [('a', Low(1)), ('z', Low(map))].into_iter().collect(),
+            sorted: [((1, 2), Low(1)), ((3, 4), Low(sorted))].into_iter().collect(),
+            value: Some(Low(value)).into(),
+        };
+        Top { middle: Middle { deep }, count: Value::new(count) }
+    };
+    #[allow(clippy::type_complexity)]
+    let cases: [(&dyn Fn(&mut DeepTx), Top, &str); 4] = [
+        (&|d| d.table[2].0 = 11, top([1, 1, 11], 1, 1, 1, 0), "table[2]"),
+        (&|d| d.map.get_mut(&'z').unwrap().0 = 11, top([1; 3], 11, 1, 1, 0), "map['z']"),
+        (&|d| d.sorted.get_mut(&(3, 4)).unwrap().0 = 11, top([1; 3], 1, 11, 1, 0), "sorted[(3, 4)]"),
+        (&|d| *d.value = Some(Low(11)), top([1; 3], 1, 1, 11, 0), "value"),
+    ];
+    let good = Store::new(top([1; 3], 1, 1, 1, 0)).unwrap();
+    for (change, wrong_start, place) in cases {
+        let changed = good
+            .atomic(|t| {
+                change(&mut t.middle.deep);
+                Ok::<_, Broken>(())
+            })
+            .unwrap_err();
+        for b in [changed, Store::new(wrong_start).map(|_| ()).unwrap_err()] {
+            assert_eq!(b.to_string(), format!("rule broken: low, in middle.deep.{place} (11 is not under 10)"));
+        }
+    }
+    // The rule of a state inside another, and of the whole state.
+    let b = good
+        .atomic(|t| {
+            t.middle.deep.table.push(Low(1));
+            Ok::<_, Broken>(())
+        })
+        .unwrap_err();
+    assert_eq!(b.to_string(), "rule broken: short, in middle.deep (4 rows)");
+    let b = Store::new(top([1; 3], 1, 1, 1, 5)).map(|_| ()).unwrap_err();
+    assert_eq!((b.place().as_str(), b.details(), b.to_string().as_str()), ("", None, "rule broken: none"));
 }

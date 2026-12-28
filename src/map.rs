@@ -1,4 +1,4 @@
-use crate::{Part, Rule};
+use crate::{check_row, Broken, Part, Rule};
 use std::borrow::Borrow;
 use std::collections::{hash_map, HashMap};
 use std::fmt;
@@ -96,7 +96,7 @@ impl<'a, K, T> IntoIterator for &'a Map<K, T> {
     }
 }
 
-impl<K: Hash + Eq + Clone, T: Rule + Clone> Part for Map<K, T> {
+impl<K: Hash + Eq + Clone + fmt::Debug, T: Rule + Clone> Part for Map<K, T> {
     type Tx<'a>
         = MapTx<'a, K, T>
     where
@@ -105,11 +105,11 @@ impl<K: Hash + Eq + Clone, T: Rule + Clone> Part for Map<K, T> {
     fn tx(&mut self) -> MapTx<'_, K, T> {
         MapTx { map: self }
     }
-    fn check_changes(&self) -> Result<(), &'static str> {
-        self.journal.iter().try_for_each(|(k, _)| self.rows.get(k).map_or(Ok(()), T::check))
+    fn check_changes(&self) -> Result<(), Broken> {
+        self.journal.iter().try_for_each(|(k, _)| self.rows.get(k).map_or(Ok(()), |row| check_row(k, row)))
     }
-    fn check_all(&self) -> Result<(), &'static str> {
-        self.rows.values().try_for_each(T::check)
+    fn check_all(&self) -> Result<(), Broken> {
+        self.rows.iter().try_for_each(|(k, row)| check_row(k, row))
     }
     fn rollback(&mut self) {
         while let Some((key, old)) = self.journal.pop() {

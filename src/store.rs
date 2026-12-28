@@ -43,7 +43,7 @@ impl<S: State> Attempt<'_, S> {
         let mut tx = self.state.tx();
         let r = f(&mut tx)?;
         let actions = S::take_actions(tx);
-        self.state.check_changes().map_err(|rule| E::from(Broken(rule)))?;
+        self.state.check_changes()?;
         Ok((r, actions))
     }
 
@@ -60,7 +60,7 @@ impl<S: State> Attempt<'_, S> {
 impl<S: State> Store<S> {
     /// Fails if a rule is broken already.
     pub fn new(state: S) -> Result<Self, Broken> {
-        state.check_all().map_err(Broken)?;
+        state.check_all()?;
         Ok(Store { state: RwLock::new(state), writer: AtomicUsize::new(0) })
     }
 

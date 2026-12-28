@@ -1,4 +1,4 @@
-use crate::{Part, Rule};
+use crate::{check_row, Broken, Part, Rule};
 use std::borrow::Borrow;
 use std::collections::{btree_map, BTreeMap};
 use std::fmt;
@@ -117,7 +117,7 @@ impl<'a, K, T> IntoIterator for &'a SortedMap<K, T> {
     }
 }
 
-impl<K: Ord + Clone, T: Rule + Clone> Part for SortedMap<K, T> {
+impl<K: Ord + Clone + fmt::Debug, T: Rule + Clone> Part for SortedMap<K, T> {
     type Tx<'a>
         = SortedMapTx<'a, K, T>
     where
@@ -126,11 +126,11 @@ impl<K: Ord + Clone, T: Rule + Clone> Part for SortedMap<K, T> {
     fn tx(&mut self) -> SortedMapTx<'_, K, T> {
         SortedMapTx { map: self }
     }
-    fn check_changes(&self) -> Result<(), &'static str> {
-        self.journal.iter().try_for_each(|(k, _)| self.rows.get(k).map_or(Ok(()), T::check))
+    fn check_changes(&self) -> Result<(), Broken> {
+        self.journal.iter().try_for_each(|(k, _)| self.rows.get(k).map_or(Ok(()), |row| check_row(k, row)))
     }
-    fn check_all(&self) -> Result<(), &'static str> {
-        self.rows.values().try_for_each(T::check)
+    fn check_all(&self) -> Result<(), Broken> {
+        self.rows.iter().try_for_each(|(k, row)| check_row(k, row))
     }
     fn rollback(&mut self) {
         while let Some((key, old)) = self.journal.pop() {

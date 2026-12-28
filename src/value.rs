@@ -1,4 +1,4 @@
-use crate::{Part, Rule};
+use crate::{check, Broken, Part, Rule};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
@@ -50,15 +50,15 @@ impl<T: Rule + Clone> Part for Value<T> {
     fn tx(&mut self) -> ValueTx<'_, T> {
         ValueTx { value: self }
     }
-    fn check_changes(&self) -> Result<(), &'static str> {
+    fn check_changes(&self) -> Result<(), Broken> {
         if self.before.is_some() {
-            self.now.check()
+            check(&self.now)
         } else {
             Ok(())
         }
     }
-    fn check_all(&self) -> Result<(), &'static str> {
-        self.now.check()
+    fn check_all(&self) -> Result<(), Broken> {
+        check(&self.now)
     }
     fn rollback(&mut self) {
         if let Some(old) = self.before.take() {

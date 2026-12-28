@@ -1,4 +1,4 @@
-use crate::{Part, Rule};
+use crate::{check, Broken, Part, Row, Rule};
 use std::fmt;
 use std::ops::{Index, IndexMut};
 
@@ -97,6 +97,12 @@ impl<'a, T> IntoIterator for &'a Table<T> {
     }
 }
 
+impl<T: Rule> Table<T> {
+    fn check_row(&self, i: usize) -> Result<(), Broken> {
+        self.rows.get(i).map_or(Ok(()), check).map_err(|b| b.in_row(Row::Number(i)))
+    }
+}
+
 impl<T: Rule + Clone> Part for Table<T> {
     type Tx<'a>
         = TableTx<'a, T>
@@ -105,15 +111,15 @@ impl<T: Rule + Clone> Part for Table<T> {
     fn tx(&mut self) -> TableTx<'_, T> {
         TableTx { table: self }
     }
-    fn check_changes(&self) -> Result<(), &'static str> {
+    fn check_changes(&self) -> Result<(), Broken> {
         self.journal.iter().try_for_each(|u| match u {
             // Every place where a row changed or arrived. It may have gone since.
-            Undo::Set(i, _) | Undo::Push(i) | Undo::SwapRemove(i, _) => self.rows.get(*i).map_or(Ok(()), T::check),
+            Undo::Set(i, _) | Undo::Push(i) | Undo::SwapRemove(i, _) => self.check_row(*i),
             Undo::Pop(_) => Ok(()),
         })
     }
-    fn check_all(&self) -> Result<(), &'static str> {
-        self.rows.iter().try_for_each(T::check)
+    fn check_all(&self) -> Result<(), Broken> {
+        (0..self.len()).try_for_each(|i| self.check_row(i))
     }
     fn rollback(&mut self) {
         while let Some(u) = self.journal.pop() {

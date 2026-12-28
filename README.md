@@ -38,6 +38,12 @@ fn transfer(bank: &Store<Bank>, from: &str, to: &str, amount: i64) -> Result<(),
 If the balance would go below zero, `transfer` returns an error and nothing has changed: not the
 balances, not the fees. The same goes if the closure returns `Err`, or panics.
 
+The error says which rule, where, and why if the rule has a `details` method:
+
+```text
+rule broken: no debt, in accounts["ann"] (balance -5)
+```
+
 ## Fallbacks
 
 A chain of plans: the first that is not refused is kept.
@@ -72,7 +78,7 @@ It can't catch a rule that nobody declared, nor an operation that returns `Ok` h
 
 Old values go to a journal just before they change, and only changed rows are checked. The cost depends
 on what an operation changes, not on the size of the state. In `examples/market.rs`, a sale changing 2
-rows among 100,000 takes about 25 ns with one thread and 140 ns with four (2-core machine).
+rows among 100,000 takes about 40 ns with one thread and 130 ns with four (2-core machine).
 
 ```sh
 cargo run --release --example market

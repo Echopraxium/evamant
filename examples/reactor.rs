@@ -79,6 +79,10 @@ impl Rule for Plant {
         }
         Ok(())
     }
+    fn details(&self) -> Option<String> {
+        let state = if *self.stopped { "stopped".into() } else { format!("order {} %", self.order.round()) };
+        Some(format!("{} pumps running, {state}", running(&self.pumps)))
+    }
 }
 
 /// A power station in balance at full power.

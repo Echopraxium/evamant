@@ -7,6 +7,7 @@
 - `Table`, `Map`, `SortedMap` and `Value`, whose changes can be undone
 - `iter_mut` to change every row of a `Table`
 - `Rule`, for rows and for the whole state; an `Option` follows the rule of what it holds
+- `Broken` says which rule, where (`accounts["ann"]`) and why (`Rule::details`)
 - `state!`, with `on_commit`
 - Examples: `market` (short), `orders` (a whole order book) and `oven` (an order that a surprise makes useless, before or
   after it starts) and `reactor` (a toy nuclear plant)

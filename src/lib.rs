@@ -87,6 +87,12 @@ pub trait Rule {
     fn check(&self) -> Result<(), &'static str> {
         Ok(())
     }
+    /// What to say besides the name of the rule: usually the values that broke it. See [`Broken::details`].
+    ///
+    /// Only called once a rule is broken, on the values that broke it, just before they are undone.
+    fn details(&self) -> Option<String> {
+        None
+    }
 }
 
 macro_rules! no_rule {
@@ -119,21 +125,116 @@ impl<T: Rule> Rule for Option<T> {
     fn check(&self) -> Result<(), &'static str> {
         self.as_ref().map_or(Ok(()), T::check)
     }
+    fn details(&self) -> Option<String> {
+        self.as_ref().and_then(T::details)
+    }
+}
+
+/// Checks the rule of a row found by key.
+fn check_row<K: fmt::Debug, T: Rule>(key: &K, row: &T) -> Result<(), Broken> {
+    check(row).map_err(|b| b.in_row(Row::Key(format!("{key:?}"))))
 }
 
 /// A rule was broken, so the change was undone.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Broken(&'static str);
+///
+/// ```
+/// use evamant::{state, Broken, Map, Rule, Store};
+///
+/// #[derive(Clone)]
+/// struct Account { balance: i64 }
+/// impl Rule for Account {
+///     fn check(&self) -> Result<(), &'static str> {
+///         if self.balance >= 0 { Ok(()) } else { Err("no debt") }
+///     }
+///     fn details(&self) -> Option<String> {
+///         Some(format!("balance {}", self.balance))
+///     }
+/// }
+/// state! { struct Bank as BankTx { accounts: Map<&'static str, Account> } }
+/// impl Rule for Bank {}
+///
+/// let bank = Store::new(Bank { accounts: Map::from_iter([("ann", Account { balance: 10 })]) })?;
+/// let broken = bank
+///     .atomic(|b| { b.accounts.get_mut("ann").unwrap().balance -= 15; Ok::<_, Broken>(()) })
+///     .unwrap_err();
+/// assert_eq!(broken.rule(), "no debt");
+/// assert_eq!(broken.place(), r#"accounts["ann"]"#);
+/// assert_eq!(broken.details(), Some("balance -5"));
+/// assert_eq!(broken.to_string(), r#"rule broken: no debt, in accounts["ann"] (balance -5)"#);
+/// # Ok::<(), Broken>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Broken {
+    rule: &'static str,
+    details: Option<String>,
+    // Where. Not a text yet: many refusals are never read, and this is noted while the lock is held.
+    row: Row,
+    field: &'static str,
+    /// States around the field, the closest first.
+    around: Vec<&'static str>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Row {
+    None,
+    Number(usize),
+    Key(String),
+}
 
 impl Broken {
-    /// Name of the rule, as given by [`Rule::check`].
+    /// Name of the rule, as given by [`Rule::check`]. The one to compare with in a program.
     pub fn rule(&self) -> &'static str {
-        self.0
+        self.rule
     }
+    /// What [`Rule::details`] had to say.
+    pub fn details(&self) -> Option<&str> {
+        self.details.as_deref()
+    }
+    /// Which value broke it, such as `accounts["ann"]` or `rods[3]`. Empty for a rule of the whole state.
+    ///
+    /// To be read by a person. It holds the key of the row: mind where you show it.
+    pub fn place(&self) -> String {
+        let mut place = String::new();
+        for state in self.around.iter().rev() {
+            place += state;
+            place += ".";
+        }
+        place += self.field;
+        match &self.row {
+            Row::None => {}
+            Row::Number(i) => place += &format!("[{i}]"),
+            Row::Key(key) => place += &format!("[{key}]"),
+        }
+        place
+    }
+    fn in_row(self, row: Row) -> Self {
+        Broken { row, ..self }
+    }
+    #[doc(hidden)]
+    pub fn in_field(mut self, name: &'static str) -> Self {
+        if self.field.is_empty() {
+            self.field = name;
+        } else {
+            self.around.push(name);
+        }
+        self
+    }
+}
+
+/// Checks the rule of one value.
+#[doc(hidden)]
+#[inline]
+pub fn check<T: Rule>(value: &T) -> Result<(), Broken> {
+    value.check().map_err(|rule| Broken { rule, details: value.details(), row: Row::None, field: "", around: vec![] })
 }
 impl fmt::Display for Broken {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "rule broken: {}", self.0)
+        write!(f, "rule broken: {}", self.rule)?;
+        let place = self.place();
+        if !place.is_empty() {
+            write!(f, ", in {place}")?;
+        }
+        self.details().map_or(Ok(()), |d| write!(f, " ({d})"))
     }
 }
 impl std::error::Error for Broken {}
@@ -150,10 +251,10 @@ pub trait Part {
     fn tx(&mut self) -> Self::Tx<'_>;
     /// Rules of what has changed since the last `commit` or `rollback`.
     #[doc(hidden)]
-    fn check_changes(&self) -> Result<(), &'static str>;
+    fn check_changes(&self) -> Result<(), Broken>;
     /// Rules of everything.
     #[doc(hidden)]
-    fn check_all(&self) -> Result<(), &'static str>;
+    fn check_all(&self) -> Result<(), Broken>;
     #[doc(hidden)]
     fn rollback(&mut self);
     /// Forgets the old values.
@@ -226,13 +327,15 @@ macro_rules! state {
                     __life: ::std::marker::PhantomData,
                 }
             }
-            fn check_changes(&self) -> ::std::result::Result<(), &'static str> {
-                $($crate::Part::check_changes(&self.$field)?;)*
-                $crate::Rule::check(self)
+            fn check_changes(&self) -> ::std::result::Result<(), $crate::Broken> {
+                $($crate::Part::check_changes(&self.$field)
+                    .map_err(|b| b.in_field(::std::stringify!($field)))?;)*
+                $crate::check(self)
             }
-            fn check_all(&self) -> ::std::result::Result<(), &'static str> {
-                $($crate::Part::check_all(&self.$field)?;)*
-                $crate::Rule::check(self)
+            fn check_all(&self) -> ::std::result::Result<(), $crate::Broken> {
+                $($crate::Part::check_all(&self.$field)
+                    .map_err(|b| b.in_field(::std::stringify!($field)))?;)*
+                $crate::check(self)
             }
             fn rollback(&mut self) {
                 $($crate::Part::rollback(&mut self.$field);)*

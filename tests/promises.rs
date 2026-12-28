@@ -178,7 +178,7 @@ fn a_rule_may_be_broken_for_a_moment() {
 fn a_store_starts_right() {
     let mut a = all();
     a.map = [("bad".to_string(), Small(-1))].into_iter().collect();
-    assert_eq!(Store::new(a).unwrap_err().to_string(), "rule broken: small");
+    assert_eq!(Store::new(a).unwrap_err().to_string(), "rule broken: small, in map[\"bad\"]");
     // every row is right, but the state as a whole is not
     let mut a = all();
     a.table = vec![Small(1); 31].into();
