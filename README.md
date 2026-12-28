@@ -111,14 +111,18 @@ hundred seats.
 ## On time?
 
 The lock is short, but it is a lock: a change waits for the others, and the system may stop a thread at the
-wrong moment. `examples/delays.rs` measures it, for a change of 2 rows among 100,000 (2-core Linux machine):
+wrong moment. `examples/delays.rs` measures it, for a change of 2 rows among 100,000. Half of the changes
+take less than the first number; the second is the worst of 50,000:
 
-| Meanwhile | half | 99.9 % | worst |
-|---|---|---|---|
-| nothing | 0.1 µs | 4 µs | 20 µs |
-| another thread changes non-stop | 0.7 µs | 40 µs | 1 ms |
-| another thread reads all the rows non-stop (13 µs each time) | 25 µs | 0.1 ms | 1 ms |
-| three threads change non-stop | 0.7 µs | up to 4 ms | 8 ms |
+| Meanwhile | Windows, 6 cores (i5-11400H) | Linux, 2 cores (virtual machine) |
+|---|---|---|
+| nothing | 0.2 µs, 0.2 ms | 0.2 µs, 0.02 ms |
+| another thread changes non-stop | 0.4 µs, 0.2 ms | 0.5 µs, 0.9 ms |
+| three threads change non-stop | 0.8 µs, 0.3 ms | 0.5 µs, 8.4 ms |
+| another thread reads all the rows non-stop | 4.8 µs, 0.2 ms | 23 µs, 1.2 ms |
+| three threads read all the rows non-stop | 17 µs, 1.7 ms | 0.2 µs, 8.0 ms |
+
+Reading all the rows takes 13 µs on both. With more busy threads than cores, the wait is mostly for a core.
 
 Good for a server, a game, a control panel. Not for a loop that must never be late (sound, motors): keep that
 loop out of the store, and send it copies.
