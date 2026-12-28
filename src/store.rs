@@ -1,4 +1,4 @@
-use crate::{Broken, State};
+use crate::{Actions, Broken, Part, State};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
@@ -34,6 +34,29 @@ impl<S: State> Drop for Attempt<'_, S> {
     }
 }
 
+impl<S: State> Attempt<'_, S> {
+    /// Changes the state and checks the rules. After an error, the change is still to be undone.
+    fn change<R, E: From<Broken>>(
+        &mut self,
+        f: impl for<'a> FnOnce(&mut S::Tx<'a>) -> Result<R, E>,
+    ) -> Result<(R, Actions), E> {
+        let mut tx = self.state.tx();
+        let r = f(&mut tx)?;
+        let actions = S::take_actions(tx);
+        self.state.check_changes().map_err(|rule| E::from(Broken(rule)))?;
+        Ok((r, actions))
+    }
+
+    /// Keeps the change, releases the lock, then runs what was waiting for it.
+    fn keep(mut self, actions: Actions) {
+        self.keep = true;
+        drop(self);
+        for action in actions {
+            action();
+        }
+    }
+}
+
 impl<S: State> Store<S> {
     /// Fails if a rule is broken already.
     pub fn new(state: S) -> Result<Self, Broken> {
@@ -51,21 +74,51 @@ impl<S: State> Store<S> {
     ///
     /// If called inside `atomic` on the same store: there would be no answer but to wait forever.
     pub fn atomic<R, E: From<Broken>>(&self, f: impl for<'a> FnOnce(&mut S::Tx<'a>) -> Result<R, E>) -> Result<R, E> {
+        let mut attempt = self.lock();
+        let (r, actions) = attempt.change(f)?;
+        attempt.keep(actions);
+        Ok(r)
+    }
+
+    /// Several ways to change the state: the first that is not refused is kept.
+    ///
+    /// Nothing happens before [`Plans::run`]. Each plan is a whole [`atomic`](Store::atomic) change, with
+    /// the same rules. If it is refused, it is undone, and the next plan starts from the state as it was.
+    /// The lock is held from the first plan to the last: no other thread acts in between.
+    ///
+    /// ```
+    /// use evamant::{state, Broken, Rule, Store, Value};
+    /// #[derive(Clone)]
+    /// struct Stock(u32);
+    /// impl Rule for Stock {
+    ///     fn check(&self) -> Result<(), &'static str> {
+    ///         if self.0 <= 10 { Ok(()) } else { Err("full") }
+    ///     }
+    /// }
+    /// state! { struct Shop as ShopTx { stock: Value<Stock> } }
+    /// impl Rule for Shop {}
+    ///
+    /// let shop = Store::new(Shop { stock: Stock(7).into() })?;
+    /// let kept = shop
+    ///     .plan(|s| { s.stock.0 += 5; Ok::<_, Broken>(5) })
+    ///     .or(|s, _refusal| { let room = 10 - s.stock.0; s.stock.0 += room; Ok(room) })
+    ///     .run()?;
+    /// assert_eq!((kept.plan, kept.value), (1, 3)); // the fallback, and what it returned
+    /// # Ok::<(), Broken>(())
+    /// ```
+    pub fn plan<'p, R, E: From<Broken>>(
+        &'p self,
+        f: impl for<'a> FnOnce(&mut S::Tx<'a>) -> Result<R, E> + 'p,
+    ) -> Plans<'p, S, R, E> {
+        Plans { store: self, first: Box::new(f), others: vec![] }
+    }
+
+    fn lock(&self) -> Attempt<'_, S> {
         self.not_inside();
         // Going on after a panic is right: the change in progress has been undone.
         let state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         self.writer.store(thread_id(), Relaxed);
-        let mut attempt = Attempt { state, writer: &self.writer, keep: false };
-        let mut tx = attempt.state.tx();
-        let r = f(&mut tx)?;
-        let actions = S::take_actions(tx);
-        attempt.state.check_changes().map_err(|rule| E::from(Broken(rule)))?;
-        attempt.keep = true;
-        drop(attempt);
-        for action in actions {
-            action();
-        }
-        Ok(r)
+        Attempt { state, writer: &self.writer, keep: false }
     }
 
     /// Reads the state, as it was at one instant. Several threads can read at once; writers wait.
@@ -89,6 +142,58 @@ impl<S: State> Store<S> {
             self.writer.load(Relaxed) != thread_id(),
             "store used inside its own `atomic`: use the argument of the closure"
         );
+    }
+}
+
+type First<'p, S, R, E> = Box<dyn for<'a> FnOnce(&mut <S as Part>::Tx<'a>) -> Result<R, E> + 'p>;
+type Other<'p, S, R, E> = Box<dyn for<'a> FnOnce(&mut <S as Part>::Tx<'a>, E) -> Result<R, E> + 'p>;
+
+/// A change and its fallbacks, in order. See [`Store::plan`].
+#[must_use = "nothing happens before `run`"]
+pub struct Plans<'p, S: State, R, E> {
+    store: &'p Store<S>,
+    first: First<'p, S, R, E>,
+    others: Vec<Other<'p, S, R, E>>,
+}
+
+/// What [`Plans::run`] kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept<R> {
+    /// What the plan returned.
+    pub value: R,
+    /// Which plan it was. 0 is the first; anything else is a fallback, which may deserve a warning.
+    pub plan: usize,
+}
+
+impl<'p, S: State, R, E: From<Broken>> Plans<'p, S, R, E> {
+    /// What to do if every plan so far is refused.
+    ///
+    /// `f` receives the last refusal. If a fallback makes no sense for it, return it: `Err(refusal)`.
+    pub fn or(mut self, f: impl for<'a> FnOnce(&mut S::Tx<'a>, E) -> Result<R, E> + 'p) -> Self {
+        self.others.push(Box::new(f));
+        self
+    }
+
+    /// Tries each plan in turn. If all are refused, nothing has changed, and the last refusal is returned.
+    ///
+    /// A panic is a bug, not a refusal: it undoes the change and goes on, without trying another plan.
+    ///
+    /// # Panics
+    ///
+    /// If called inside `atomic` on the same store, or inside a plan.
+    pub fn run(self) -> Result<Kept<R>, E> {
+        let mut attempt = self.store.lock();
+        let mut result = attempt.change(self.first);
+        let mut plan = 0;
+        for f in self.others {
+            let Err(refusal) = result else { break };
+            attempt.state.rollback();
+            result = attempt.change(|tx| f(tx, refusal));
+            plan += 1;
+        }
+        let (value, actions) = result?;
+        attempt.keep(actions);
+        Ok(Kept { value, plan })
     }
 }
 

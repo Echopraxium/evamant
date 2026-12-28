@@ -67,7 +67,7 @@ fn change_everything(s: &mut AllTx) {
 
 #[derive(Debug, PartialEq)]
 enum Error {
-    Mine,
+    Mine(usize),
     Rule(Broken),
 }
 impl From<Broken> for Error {
@@ -82,9 +82,9 @@ fn an_error_undoes_everything() {
     assert_eq!(
         s.atomic(|s| {
             change_everything(s);
-            Err::<(), _>(Error::Mine)
+            Err::<(), _>(Error::Mine(0))
         }),
-        Err(Error::Mine)
+        Err(Error::Mine(0))
     );
     assert_eq!(s.into_inner(), all());
 }
@@ -198,7 +198,7 @@ fn actions_wait_for_the_commit() {
     };
     let _ = s.atomic(|t| {
         t.on_commit(action(false));
-        Err::<(), _>(Error::Mine)
+        Err::<(), _>(Error::Mine(0))
     });
     let _ = s.atomic(|t| {
         t.on_commit(action(false));
@@ -258,9 +258,9 @@ fn swapped_handles_change_nothing_to_the_promise() {
             tb.value.0 = 1;
             Ok::<_, Error>(())
         })?;
-        Err::<(), _>(Error::Mine)
+        Err::<(), _>(Error::Mine(0))
     });
-    assert_eq!(r, Err(Error::Mine));
+    assert_eq!(r, Err(Error::Mine(0)));
     assert_eq!(a.into_inner(), all());
     b.read(|b| assert_eq!((b.table[1].clone(), b.value.0), (Small(0), 1)));
 }
@@ -315,7 +315,7 @@ fn random_changes_against_a_model() {
                 }
             }
             if fail {
-                Err(Error::Mine)
+                Err(Error::Mine(0))
             } else {
                 Ok(())
             }
@@ -350,7 +350,7 @@ fn threads_never_see_a_change_in_progress() {
                     let _ = s.atomic(|s| {
                         s.table[i].0 -= 3;
                         if n % 11 == 0 {
-                            return Err(Error::Mine);
+                            return Err(Error::Mine(0));
                         }
                         s.map.get_mut(["a", "b"][n % 2]).unwrap().0 += 3;
                         Ok(())
@@ -405,7 +405,7 @@ fn random_changes_to_a_sorted_map() {
                 }
             }
             if fail {
-                Err(Error::Mine)
+                Err(Error::Mine(0))
             } else {
                 Ok(())
             }
@@ -420,4 +420,146 @@ fn random_changes_to_a_sorted_map() {
         s.read(|s| assert!(s.rows.iter().map(|(k, r)| (*k, r.0)).eq(model.iter().map(|(k, v)| (*k, *v)))));
     }
     assert!(kept > 10_000 && undone > 10_000, "weak test: {kept} {undone}");
+}
+
+/// What a chain of plans keeps, and what each plan saw on its way.
+#[test]
+fn plans_are_tried_in_order_from_the_same_state() {
+    use std::sync::Mutex;
+    let sent = Arc::new(Mutex::new(vec![]));
+    // Bit n: plan n is accepted.
+    for accepted in 0..8 {
+        for by_rule in [false, true] {
+            let store = Store::new(all()).unwrap();
+            let tried = Mutex::new(vec![]);
+            let step = |s: &mut AllTx, n: usize| {
+                tried.lock().unwrap().push(n);
+                assert_eq!((s.table.len(), s.table[1].0, s.map.len(), s.value.0), (5, 1, 2, 7), "starts clean");
+                assert_eq!((s.inner.list.len(), s.inner.list[0].0), (1, 1), "starts clean");
+                change_everything(s);
+                s.value.0 = 10 + n as i64;
+                let sent = sent.clone();
+                s.on_commit(move || sent.lock().unwrap().push(n));
+                match (accepted >> n & 1 == 1, by_rule) {
+                    (true, _) => Ok(n),
+                    (false, true) => {
+                        s.value.0 = 100;
+                        Ok(n)
+                    }
+                    (false, false) => Err(Error::Mine(n)),
+                }
+            };
+            let same = |e: Error, n: usize| match e {
+                Error::Mine(m) => assert!(!by_rule && m == n),
+                Error::Rule(b) => assert!(by_rule && b.rule() == "small"),
+            };
+            let result = store
+                .plan(|s| step(s, 0))
+                .or(|s, e| {
+                    same(e, 0);
+                    step(s, 1)
+                })
+                .or(|s, e| {
+                    same(e, 1);
+                    step(s, 2)
+                })
+                .run();
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            match (0..3).find(|n| accepted >> n & 1 == 1) {
+                Some(n) => {
+                    let kept = result.unwrap_or_else(|_| panic!("plan {n} is right"));
+                    assert_eq!((kept.plan, kept.value), (n, n));
+                    assert_eq!(*tried.lock().unwrap(), (0..=n).collect::<Vec<_>>());
+                    assert_eq!(sent, [n], "only the message of the plan that is kept");
+                    let expected = Store::new(all()).unwrap();
+                    expected
+                        .atomic(|s| {
+                            change_everything(s);
+                            s.value.0 = 10 + n as i64;
+                            Ok::<_, Broken>(())
+                        })
+                        .unwrap();
+                    assert_eq!(store.into_inner(), expected.into_inner());
+                }
+                None => {
+                    same(result.expect_err("no plan is right"), 2);
+                    assert_eq!(sent, []);
+                    assert_eq!(store.into_inner(), all());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_panic_is_not_a_refusal() {
+    for wrong in 0..2 {
+        let store = Store::new(all()).unwrap();
+        let mut last = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            store
+                .plan(|s| {
+                    change_everything(s);
+                    assert!(wrong != 0, "bug");
+                    Err::<(), _>(Error::Mine(0))
+                })
+                .or(|s, _| {
+                    change_everything(s);
+                    panic!("bug")
+                })
+                .or(|_, _| {
+                    last = true;
+                    Ok(())
+                })
+                .run()
+        }));
+        assert!(r.is_err() && !last);
+        store.atomic(|_| Ok::<_, Broken>(())).unwrap();
+        assert_eq!(store.into_inner(), all());
+    }
+}
+
+/// Between a plan and its fallback, no other thread acts.
+#[test]
+fn nobody_comes_between_two_plans() {
+    let store = Store::new(all()).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    let seen = std::cell::Cell::new(0);
+                    store
+                        .plan(|s| {
+                            seen.set(s.value.0);
+                            s.value.0 = 100;
+                            std::thread::yield_now();
+                            Ok::<_, Broken>(())
+                        })
+                        .or(|s, _| {
+                            assert_eq!(s.value.0, seen.get());
+                            s.value.0 = (s.value.0 + 1) % 100;
+                            Ok(())
+                        })
+                        .run()
+                        .unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(store.into_inner().value.0, (7 + 8_000) % 100);
+}
+
+#[test]
+fn a_plan_does_nothing_before_it_runs_and_never_waits_for_itself() {
+    let store = Store::new(all()).unwrap();
+    let mut called = false;
+    drop(store.plan(|_| {
+        called = true;
+        Ok::<_, Broken>(())
+    }));
+    assert!(!called);
+    let inside = || store.plan(|_| Ok::<_, Broken>(())).run().is_ok();
+    let r = catch_unwind(AssertUnwindSafe(|| store.plan(|_| Ok::<_, Broken>(inside())).run().is_ok()));
+    assert!(r.is_err());
+    assert!(inside());
 }

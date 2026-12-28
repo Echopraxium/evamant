@@ -49,6 +49,8 @@
 //! - A rule is broken once the closure has finished. In the middle, it may be.
 //! - The closure panics.
 //!
+//! After a refusal, a fallback can take over at once: see [`Store::plan`].
+//!
 //! # What it costs
 //!
 //! Before a row changes, its old value is copied to a journal; only changed rows are checked. The
@@ -71,7 +73,7 @@ mod value;
 
 pub use map::{Map, MapTx};
 pub use sorted::{SortedMap, SortedMapTx};
-pub use store::Store;
+pub use store::{Kept, Plans, Store};
 pub use table::{Table, TableTx};
 pub use value::{Value, ValueTx};
 

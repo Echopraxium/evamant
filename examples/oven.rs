@@ -6,7 +6,7 @@
 //! measure judges it again: heat less, pause, start again, stop.
 //!
 //! cargo run --example oven
-use evamant::{state, Broken, Rule, Store, Value};
+use evamant::{state, Broken, Kept, Rule, Store, Value};
 
 /// What the sensor says. No rule here: a measure is a fact, refusing it would only hide it.
 #[derive(Clone, Copy)]
@@ -60,8 +60,10 @@ impl From<Broken> for Refused {
 const GAIN: f64 = 0.12;
 
 /// Opens an order, and raises the power by what is missing, no more. Returns the new power.
-fn heat(oven: &Store<Oven>, order: &Order) -> Result<f64, Refused> {
-    oven.atomic(|o| {
+///
+/// If that is more than the oven can do, falls back on full power: late is better than never.
+fn heat(oven: &Store<Oven>, order: &Order) -> Result<Kept<f64>, Refused> {
+    oven.plan(|o| {
         // No measure can arrive between this forecast and the change of power.
         let forecast = o.measure.temperature + o.measure.speed * order.minutes;
         let missing = order.goal - forecast;
@@ -72,6 +74,15 @@ fn heat(oven: &Store<Oven>, order: &Order) -> Result<f64, Refused> {
         *o.order = Some(*order);
         Ok(o.power.0)
     })
+    .or(|o, refusal| match refusal {
+        Refused::Useless => Err(refusal), // no fallback for that
+        Refused::Rule(_) => {
+            o.power.0 = 100.0;
+            *o.order = Some(*order);
+            Ok(100.0)
+        }
+    })
+    .run()
 }
 
 #[derive(Debug, PartialEq)]
@@ -137,10 +148,10 @@ fn main() {
     let order = Order { goal: 80.0, minutes: 5.0 };
     // The order was decided at 60 degrees, with a rise of 1 degree per minute. Then, before it is applied:
     let cases = [
-        ("nothing new", 60.0, 1.0, Ok(45.0)),
-        ("a weak source", 62.0, 2.4, Ok(30.0)),
+        ("nothing new", 60.0, 1.0, Ok(Kept { value: 45.0, plan: 0 })),
+        ("a weak source", 62.0, 2.4, Ok(Kept { value: 30.0, plan: 0 })),
         ("a strong source", 64.0, 5.0, Err(Refused::Useless)),
-        ("a door left open", 40.0, -2.0, Err(Refused::Rule("power between -100 and 100 %"))),
+        ("a door left open", 40.0, -2.0, Ok(Kept { value: 100.0, plan: 1 })),
     ];
     for (surprise, temperature, speed, expected) in cases {
         let start = Measure { temperature: 60.0, speed: 1.0 };
@@ -150,7 +161,7 @@ fn main() {
             Ok::<_, Broken>(())
         })
         .unwrap();
-        let result = heat(&oven, &order).map(|p| p.round());
+        let result = heat(&oven, &order).map(|k| Kept { value: k.value.round(), ..k });
         println!("{surprise:17} {temperature} degrees, {speed:+} per minute: {result:?}");
         assert_eq!(result, expected);
         // Refused: the power has not moved.

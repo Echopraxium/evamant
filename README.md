@@ -38,6 +38,22 @@ fn transfer(bank: &Store<Bank>, from: &str, to: &str, amount: i64) -> Result<(),
 If the balance would go below zero, `transfer` returns an error and nothing has changed: not the
 balances, not the fees. The same goes if the closure returns `Err`, or panics.
 
+## Fallbacks
+
+A chain of plans: the first that is not refused is kept.
+
+```rust,ignore
+let kept = store
+    .plan(|s| show(s, frame))
+    .or(|s, refusal| repeat_last(s))
+    .or(|s, refusal| show_black(s))
+    .run()?;
+if kept.plan > 0 { /* a fallback: worth a warning */ }
+```
+
+Each plan is a whole change, with the same rules. A refused plan is undone before the next one starts, and
+no other thread acts in between. If all are refused, nothing has changed.
+
 ## Why not a `Mutex`?
 
 A `Mutex` prevents two threads from changing the data at once. It does nothing if the code forgets a
@@ -73,7 +89,8 @@ cargo run --release --example market
 order is open, fees, cancellation, and messages sent only for what really happened.
 
 `examples/oven.rs` is a short one: an order to heat, judged again when it is applied, and refused if a surprise
-has made it useless. Once started, every new measure judges it again: heat less, pause, start again, stop.
+has made it useless. Once started, every new measure judges it again: heat less, pause, start again, stop. If the oven
+can't do what is asked, it falls back on full power.
 
 ## Limits
 
